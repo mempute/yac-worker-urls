@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>유봇</title>
+<!--
+  유봇 — 사람 쪽 유일한 입구(관제 직접 수행 2026-12-11 · 사용자 결정 21:3x~21:5x 「런처에 입력하는 것은
+  깃허브 주소 저장소 하나 · 런처 html 이 유봇 UI · 이름은 youbot.html」). 단일 파일 · 의존 0 · CDN 0 · 토큰 0.
+  1) 처음 한 번 공개 주소 저장소 좌표(소유자/저장소, 기본 mempute/yac-worker-urls)를 넣는다 → 이 브라우저의
+     localStorage 에 저장(다음부터 입력 0).
+  2) 그 저장소의 workers.txt·<워커>.txt 를 raw.githubusercontent 로 읽어(공개 · 토큰 0) 현재 워커의 유봇 UI
+     주소(`https://<호스트>/ui`, 비밀 0)로 "이동"만 한다 — 게이트웨이를 직접 호출하지 않는다(교차 출처 닫힘 유지).
+  3) 유봇 UI 는 첫 접속에 암호 설정, 이후 로그인(쿠키 유지)이다 — 보안은 그쪽이 지키고 이 파일에는 비밀이 없다.
+  UI 화면 자체는 저장소(projects/youbot-ui/static/)에 있고 워커가 서빙하므로 기능이 늘어도 이 파일은 바뀌지 않는다.
+-->
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, "Noto Sans KR", sans-serif; }
+  body { margin: 0; display: grid; place-items: center; min-height: 100vh; background: #f4f5f7; color: #1b1d20; }
+  @media (prefers-color-scheme: dark) { body { background: #15171a; color: #e6e7e9; } .card { background: #1f2227; } input { background: #15171a; color: inherit; } }
+  .card { background: #fff; border-radius: 12px; padding: 24px 28px; width: min(520px, 92vw); box-shadow: 0 2px 14px rgba(0,0,0,.08); }
+  h1 { font-size: 20px; margin: 0 0 14px; }
+  label { display: block; font-size: 13px; margin: 12px 0 4px; opacity: .8; }
+  input[type=text] { width: 100%; box-sizing: border-box; padding: 9px 10px; border: 1px solid #c9ccd1; border-radius: 8px; font-size: 14px; }
+  .row { display: flex; gap: 10px; align-items: center; margin-top: 14px; flex-wrap: wrap; }
+  button { padding: 9px 16px; border: 0; border-radius: 8px; background: #2f6feb; color: #fff; font-size: 14px; cursor: pointer; }
+  button.ghost { background: transparent; color: inherit; border: 1px solid #c9ccd1; }
+  .muted { font-size: 12px; opacity: .7; }
+  #status { margin-top: 14px; font-size: 13px; min-height: 1.4em; white-space: pre-wrap; }
+  #status.err { color: #c62828; }
+  ul.workers { list-style: none; padding: 0; margin: 10px 0 0; }
+  ul.workers li { margin: 6px 0; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>유봇</h1>
+  <div id="form">
+    <label for="repo">깃허브 주소 저장소 (소유자/저장소)</label>
+    <input id="repo" type="text" placeholder="mempute/yac-worker-urls" autocomplete="off" spellcheck="false">
+    <div class="row">
+      <button id="go">접속</button>
+      <span class="muted">처음 한 번만 입력합니다 — 이 브라우저에 저장되고 다음부터는 열면 바로 접속합니다.</span>
+    </div>
+  </div>
+  <div id="status"></div>
+  <ul id="workers" class="workers"></ul>
+  <div class="row" id="again" hidden>
+    <button class="ghost" id="change">저장소 변경</button>
+  </div>
+</div>
+<script>
+(function () {
+  "use strict";
+  var KEY = "yac_urls_repo";
+  var DEFAULT_REPO = "mempute/yac-worker-urls";
+  var BRANCH = "main";
+  var $ = function (id) { return document.getElementById(id); };
+  var status = function (msg, err) { var s = $("status"); s.textContent = msg || ""; s.className = err ? "err" : ""; };
+
+  function normRepo(v) {
+    v = (v || "").trim().replace(/^https?:\/\/github\.com\//, "").replace(/\.git$/, "").replace(/\/+$/, "");
+    return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(v) ? v : "";
+  }
+  function raw(repo, name) {
+    return "https://raw.githubusercontent.com/" + repo + "/" + BRANCH + "/" + name + "?t=" + Date.now();
+  }
+  function fetchText(url) {
+    return fetch(url, { cache: "no-store" }).then(function (r) {
+      if (!r.ok) throw new Error(r.status === 404 ? "파일 없음(" + url.split("/").pop().split("?")[0] + ")" : "HTTP " + r.status);
+      return r.text();
+    });
+  }
+  function isUiUrl(u) { return /^https:\/\/[A-Za-z0-9.-]+(:\d+)?\/[A-Za-z0-9_\/.-]*$/.test(u); }
+
+  function connect(repo) {
+    status("저장소를 읽는 중…");
+    $("workers").innerHTML = "";
+    return fetchText(raw(repo, "workers.txt")).then(function (txt) {
+      var names = txt.split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
+      if (!names.length) throw new Error("workers.txt 가 비어 있습니다 — 워커가 아직 주소를 발행하지 않았습니다.");
+      return Promise.all(names.map(function (n) {
+        return fetchText(raw(repo, n + ".txt")).then(function (u) { return { name: n, url: u.trim() }; });
+      }));
+    }).then(function (list) {
+      list = list.filter(function (w) { return isUiUrl(w.url); });
+      if (!list.length) throw new Error("읽을 수 있는 워커 주소가 없습니다.");
+      if (list.length === 1) {
+        status(list[0].name + " 유봇으로 이동합니다…");
+        location.href = list[0].url;
+        return;
+      }
+      status("워커를 고르세요.");
+      list.forEach(function (w) {
+        var li = document.createElement("li"), b = document.createElement("button");
+        b.textContent = w.name; b.onclick = function () { location.href = w.url; };
+        li.appendChild(b); $("workers").appendChild(li);
+      });
+    }).catch(function (e) {
+      status("접속 실패: " + (e && e.message ? e.message : e), true);
+      $("again").hidden = false;
+    });
+  }
+
+  function showForm() {
+    $("form").hidden = false; $("again").hidden = true;
+    $("repo").value = localStorage.getItem(KEY) || DEFAULT_REPO;
+    $("repo").focus();
+  }
+
+  $("go").onclick = function () {
+    var repo = normRepo($("repo").value) || (($("repo").value || "").trim() === "" ? DEFAULT_REPO : "");
+    if (!repo) { status("저장소는 소유자/저장소 꼴이어야 합니다(예: mempute/yac-worker-urls).", true); return; }
+    localStorage.setItem(KEY, repo);
+    $("form").hidden = true;
+    connect(repo);
+  };
+  $("change").onclick = function () { localStorage.removeItem(KEY); status(""); $("workers").innerHTML = ""; showForm(); };
+  $("repo").addEventListener("keydown", function (e) { if (e.key === "Enter") $("go").click(); });
+
+  var saved = normRepo(localStorage.getItem(KEY));
+  if (saved) { $("form").hidden = true; connect(saved); } else { showForm(); }
+})();
+</script>
+</body>
+</html>
