@@ -13,6 +13,8 @@
      주소(`https://<호스트>/ui`, 비밀 0)로 "이동"만 한다 — 게이트웨이를 직접 호출하지 않는다(교차 출처 닫힘 유지).
   3) 유봇 UI 는 첫 접속에 암호 설정, 이후 로그인(쿠키 유지)이다 — 보안은 그쪽이 지키고 이 파일에는 비밀이 없다.
   UI 화면 자체는 저장소(projects/youbot-ui/static/)에 있고 워커가 서빙하므로 기능이 늘어도 이 파일은 바뀌지 않는다.
+  4) 이 파일은 껍데기다 — 입구 동작 코드(youbot.js)도 같은 공개 저장소에서 매번 최신을 읽어 실행하므로, 입구 동작이
+     바뀌어도 사람이 이 파일을 다시 받을 일이 없다(사용자 결정 2026-12-11 22:26).
 -->
 <style>
   :root { color-scheme: light dark; font-family: system-ui, "Noto Sans KR", sans-serif; }
@@ -46,12 +48,16 @@
   <div id="status"></div>
   <ul id="workers" class="workers"></ul>
   <div class="row" id="again" hidden>
+    <button id="retry">다시 시도</button>
     <button class="ghost" id="change">저장소 변경</button>
   </div>
 </div>
 <script>
 (function () {
   "use strict";
+  /* 껍데기(PC 고정): 좌표 입력·저장 + 저장소의 youbot.js 를 매번 최신으로 읽어 실행. 동작 변경은 저장소 push 로 끝난다
+     (사용자 결정 2026-12-11 「youbot.html 이 변경될 경우도 자동으로 반영되게」). raw 는 text/plain 이라 <script src> 가
+     아니라 fetch + 간접 eval 로 실행한다(저장소는 우리 것 · 공개 · 비밀 0 — UI 를 워커가 서빙하는 것과 같은 신뢰 경계). */
   var KEY = "yac_urls_repo";
   var DEFAULT_REPO = "mempute/yac-worker-urls";
   var BRANCH = "main";
@@ -65,47 +71,24 @@
   function raw(repo, name) {
     return "https://raw.githubusercontent.com/" + repo + "/" + BRANCH + "/" + name + "?t=" + Date.now();
   }
-  function fetchText(url) {
-    return fetch(url, { cache: "no-store" }).then(function (r) {
-      if (!r.ok) throw new Error(r.status === 404 ? "파일 없음(" + url.split("/").pop().split("?")[0] + ")" : "HTTP " + r.status);
-      return r.text();
-    });
-  }
-  function isUiUrl(u) { return /^https:\/\/[A-Za-z0-9.-]+(:\d+)?\/[A-Za-z0-9_\/.-]*$/.test(u); }
-
-  function connect(repo) {
-    status("저장소를 읽는 중…");
-    $("workers").innerHTML = "";
-    return fetchText(raw(repo, "workers.txt")).then(function (txt) {
-      var names = txt.split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
-      if (!names.length) throw new Error("workers.txt 가 비어 있습니다 — 워커가 아직 주소를 발행하지 않았습니다.");
-      return Promise.all(names.map(function (n) {
-        return fetchText(raw(repo, n + ".txt")).then(function (u) { return { name: n, url: u.trim() }; });
-      }));
-    }).then(function (list) {
-      list = list.filter(function (w) { return isUiUrl(w.url); });
-      if (!list.length) throw new Error("읽을 수 있는 워커 주소가 없습니다.");
-      if (list.length === 1) {
-        status(list[0].name + " 유봇으로 이동합니다…");
-        location.href = list[0].url;
-        return;
-      }
-      status("워커를 고르세요.");
-      list.forEach(function (w) {
-        var li = document.createElement("li"), b = document.createElement("button");
-        b.textContent = w.name; b.onclick = function () { location.href = w.url; };
-        li.appendChild(b); $("workers").appendChild(li);
-      });
-    }).catch(function (e) {
-      status("접속 실패: " + (e && e.message ? e.message : e), true);
-      $("again").hidden = false;
-    });
-  }
-
   function showForm() {
     $("form").hidden = false; $("again").hidden = true;
     $("repo").value = localStorage.getItem(KEY) || DEFAULT_REPO;
     $("repo").focus();
+  }
+  function boot(repo) {
+    status("입구 코드를 읽는 중…");
+    return fetch(raw(repo, "youbot.js"), { cache: "no-store" }).then(function (r) {
+      if (!r.ok) throw new Error("youbot.js HTTP " + r.status);
+      return r.text();
+    }).then(function (code) {
+      (0, eval)(code);
+      if (typeof window.youbotRun !== "function") throw new Error("youbot.js 에 youbotRun 이 없습니다");
+      return window.youbotRun(repo, { $: $, status: status, raw: raw, showForm: showForm });
+    }).catch(function (e) {
+      status("접속 실패: " + (e && e.message ? e.message : e), true);
+      $("again").hidden = false;
+    });
   }
 
   $("go").onclick = function () {
@@ -113,13 +96,14 @@
     if (!repo) { status("저장소는 소유자/저장소 꼴이어야 합니다(예: mempute/yac-worker-urls).", true); return; }
     localStorage.setItem(KEY, repo);
     $("form").hidden = true;
-    connect(repo);
+    boot(repo);
   };
   $("change").onclick = function () { localStorage.removeItem(KEY); status(""); $("workers").innerHTML = ""; showForm(); };
+  $("retry").onclick = function () { var r = normRepo(localStorage.getItem(KEY)); if (r) { $("again").hidden = true; boot(r); } else { showForm(); } };
   $("repo").addEventListener("keydown", function (e) { if (e.key === "Enter") $("go").click(); });
 
   var saved = normRepo(localStorage.getItem(KEY));
-  if (saved) { $("form").hidden = true; connect(saved); } else { showForm(); }
+  if (saved) { $("form").hidden = true; boot(saved); } else { showForm(); }
 })();
 </script>
 </body>
