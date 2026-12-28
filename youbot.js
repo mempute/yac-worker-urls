@@ -1,17 +1,25 @@
 /* 유봇 입구 동작 코드 — youbot.html(PC 껍데기)이 공개 주소 저장소에서 매번 최신을 읽어 실행한다
    (관제 직접 수행 2026-12-11 22:2x · 사용자 결정 「youbot.html 이 변경될 경우도 자동으로 반영되게」).
    저장소 자리: projects/youbot-ui/static/youbot.js → 워커 기동 시 공개 저장소(mempute/yac-worker-urls)로 발행.
-   계약: window.youbotRun(repo, ctx) — ctx = { $, status, raw, showForm }. 공개 저장소의 workers.txt·<워커>.txt 를
+   계약: window.youbotRun(repo, ctx) — ctx = { $, status, raw, showForm, cache }. 공개 저장소의 workers.txt·<워커>.txt 를
    읽어 1대면 바로 이동, 여럿이면 목록. 게이트웨이에는 생사 확인(no-cors · 내용을 못 읽는다)과 이동만 한다. 비밀 0.
    TASK-10637: 접속이 안 되면 「기계 응답 없음 — 복구 중」 을 보이고 사전 간격으로 주소부터 다시 읽어 붙는다. 이 화면을
    PC 도우미(scripts/pc/youbot_helper.py · 127.0.0.1)가 열었으면 복구 진행 줄과 기계 명령 단추를 함께 보인다. 숨김 입력
-   값은 도우미에게만 한 번 보내고 저장하지 않는다. 값(간격·문면)의 원천은 config/youbot_helper.yml 한 벌이다. */
+   값은 도우미에게만 한 번 보내고 저장하지 않는다. 값(간격·문면)의 원천은 config/youbot_helper.yml 한 벌이다.
+   TASK-11703(결코 멈추지 않는 유봇): ① 발화창 — 워커가 없어도 받는다. 도우미 화면이면 도우미가 사전 문면 + 실측값으로
+   답하고(LLM 0), 도우미가 없으면 이 창의 세션 칸에 순서대로 쌓았다가 도우미 · 워커가 서면 넘긴다(잃는 발화 0 · 비밀 모양은
+   쌓지 않는다). ② 도우미 생사를 127.0.0.1 /ping 으로 재고, 없으면 「도우미 설치 · 다시 띄우기」 단추 하나를 보인다 —
+   누르면 youbot-helper: 로 다시 띄워 보고, 그래도 없으면 설치 파일(youbot-setup.cmd)을 내려받게 한다. 도우미가 서면
+   스스로 도우미 화면으로 넘어간다. ③ 워커가 서면 쌓인 발화를 #carry 로 워커 화면에 넘긴다(app.js 가 순서대로 보낸다). */
 (function () {
   "use strict";
-  var VERSION = "2026-12-18.1";
+  var VERSION = "2026-12-28.1";
   var CFG = { launcher_retry_sec: 10, launcher_probe_timeout_sec: 8, launcher_down_text: "기계 응답 없음 — 복구 중", helper_port: 8799 };
-  var LOST = "PC 도우미가 응답하지 않습니다 — PC 를 다시 로그인하거나 설치 한 줄을 다시 실행한 뒤 이 화면을 새로 열어 주세요.";
-  var timer = null, panelTimer = null;
+  var LOST = "PC 도우미가 응답하지 않습니다 — 아래 「도우미 설치 · 다시 띄우기」 단추 하나로 다시 띄웁니다(5분 안에 윈도가 스스로 다시 띄우기도 합니다).";
+  var HELD = "PC 도우미가 꺼져 있어 지금은 받아 두기만 합니다({n}번째) — 도우미나 워커가 서면 순서대로 넘깁니다.";
+  var SECRET = "비밀 값으로 보이는 글자가 있어 쌓지 않았습니다 — 토큰 · 암호구는 숨김 칸에 넣어 주세요.";
+  var SHELF = "youbot.shelf";
+  var timer = null, panelTimer = null, helperTimer = null;
 
   function fetchText(url) {
     return fetch(url, { cache: "no-store" }).then(function (r) {
@@ -23,12 +31,22 @@
   function el(tag, text) { var e = document.createElement(tag); if (text) e.textContent = text; return e; }
   function helperKey() { try { return sessionStorage.getItem("youbot_helper_key") || ""; } catch (e) { return ""; } }
   function onHelper() { return location.hostname === "127.0.0.1" && !!helperKey(); }
+  function helperUrl(p) { return "http://127.0.0.1:" + CFG.helper_port + (p || "/"); }
+  /* 비밀 모양(토큰 접두 · 긴 무작위 덩이) — 도우미 쪽 판정(scripts/mask_secrets.py)의 앞단 거름이다. */
+  function looksSecret(t) { return /(ghp_|gho_|ghs_|github_pat_|sk-ant-|xox[abp]-|AKIA)[A-Za-z0-9_-]{6,}|[A-Za-z0-9+\/_=-]{40,}/.test(t); }
 
-  function loadCfg(repo, raw) {
+  // ── 쌓아 두기(도우미가 없을 때 · 이 창의 세션 칸) ──
+  function shelf() { try { return JSON.parse(sessionStorage.getItem(SHELF) || "[]") || []; } catch (e) { return []; } }
+  function shelve(list) { try { sessionStorage.setItem(SHELF, JSON.stringify(list)); } catch (e) { /* 칸이 없으면 화면 줄로만 */ } }
+  function carryHash(list) { return list.length ? "#carry=" + encodeURIComponent(JSON.stringify(list)) : ""; }
+
+  function loadCfg(repo, raw, cache) {
     return fetchText(raw(repo, "youbot_launcher.json")).then(function (t) {
-      var got = JSON.parse(t);
-      Object.keys(CFG).forEach(function (k) { if (got[k]) CFG[k] = got[k]; });
-    }).catch(function () { /* 사전 사본이 아직 없으면 위 기본값 */ });
+      if (cache) cache.put("youbot_launcher.json", t);
+      return t;
+    }).catch(function () { return cache ? cache.get("youbot_launcher.json") : ""; }).then(function (t) {
+      try { var got = JSON.parse(t || "{}"); Object.keys(CFG).forEach(function (k) { if (got[k]) CFG[k] = got[k]; }); } catch (e) { /* 기본값 */ }
+    });
   }
   /* 생사 — 다른 출처라 응답 내용은 못 읽고 「닿았는가」 만 안다(5xx 구분은 도우미가 잰다). */
   function probe(url) {
@@ -36,18 +54,102 @@
     return fetch(url, { mode: "no-cors", cache: "no-store", signal: stop.signal })
       .then(function () { clearTimeout(t); return true; }, function () { clearTimeout(t); return false; });
   }
-  function readList(repo, raw) {
-    return fetchText(raw(repo, "workers.txt")).then(function (txt) {
+  /* PC 도우미 생사 — /ping 은 내용 0 · 열쇠 불요(scripts/pc/youbot_helper.py). */
+  function pingHelper() {
+    var url = helperUrl("/ping");
+    var stop = new AbortController(), t = setTimeout(function () { stop.abort(); }, 3000);
+    return fetch(url, { cache: "no-store", signal: stop.signal })
+      .then(function (r) { clearTimeout(t); return r.ok; }, function () { clearTimeout(t); return false; });
+  }
+  /* 깃허브가 답하지 않으면 마지막으로 읽은 사본(껍데기 cache)으로 붙는다 — 장애 줄 github_down. */
+  function readOne(repo, raw, cache, name) {
+    return fetchText(raw(repo, name)).then(function (t) { if (cache) cache.put(name, t); return t; }, function (e) {
+      var kept = cache ? cache.get(name) : "";
+      if (kept) return kept;
+      throw e;
+    });
+  }
+  function readList(repo, raw, cache) {
+    return readOne(repo, raw, cache, "workers.txt").then(function (txt) {
       var names = txt.split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
       if (!names.length) throw new Error("workers.txt 가 비어 있습니다 — 워커가 아직 주소를 발행하지 않았습니다.");
       return Promise.all(names.map(function (n) {
-        return fetchText(raw(repo, n + ".txt")).then(function (u) { return { name: n, url: u.trim() }; });
+        return readOne(repo, raw, cache, n + ".txt").then(function (u) { return { name: n, url: u.trim() }; });
       }));
     }).then(function (list) {
       list = list.filter(function (w) { return isUiUrl(w.url); });
       if (!list.length) throw new Error("읽을 수 있는 워커 주소가 없습니다.");
       return Promise.all(list.map(function (w) { return probe(w.url).then(function (up) { w.up = up; return w; }); }));
     });
+  }
+
+  // ── 발화창(껍데기 · 도우미 화면 공통) ──
+  function talkBox($, onSay) {
+    var box = document.getElementById("talk");
+    if (box) return box;
+    box = el("div"); box.id = "talk"; $("workers").parentNode.appendChild(box);
+    box.appendChild(el("h1", "유봇에게 말하기"));
+    var log = el("div"); log.className = "muted"; log.style.cssText = "white-space:pre-wrap;max-height:220px;overflow:auto;margin:6px 0";
+    var row = el("div"), input = el("input"), go = el("button", "보내기");
+    row.className = "row"; input.type = "text"; input.autocomplete = "off"; input.spellcheck = false; input.style.flex = "1";
+    input.placeholder = "워커가 없어도 받습니다 — 예: 상태 · 옮겨 · 기다려 · 1.2.3.4 포트 22";
+    row.appendChild(input); row.appendChild(go);
+    box.appendChild(log); box.appendChild(row);
+    function fire() {
+      var t = input.value.trim();
+      if (!t) return;
+      input.value = "";
+      onSay(t);
+    }
+    go.onclick = fire;
+    input.addEventListener("keydown", function (e) { if (e.key === "Enter") fire(); });
+    box.log = function (lines) { log.textContent = lines.join("\n"); log.scrollTop = log.scrollHeight; };
+    return box;
+  }
+  function shellSay($, t) {
+    var box = document.getElementById("talk"), lines = box && box.lines ? box.lines : [];
+    lines.push("나: " + (looksSecret(t) ? "(비밀 모양 — 쌓지 않음)" : t));
+    if (looksSecret(t)) {
+      lines.push("유봇 창: " + SECRET);
+    } else {
+      var list = shelf(); list.push({ text: t, at: Date.now() }); shelve(list);
+      lines.push("유봇 창: " + HELD.replace("{n}", list.length));
+    }
+    box.lines = lines; box.log(lines.slice(-40));
+  }
+
+  // ── 도우미 설치 · 다시 띄우기(껍데기에서만 · 단추 하나) ──
+  function installButton($, repo, raw) {
+    var b = document.getElementById("helper-install");
+    if (b) { b.hidden = false; return b; }
+    var wrap = el("div"); wrap.className = "row";
+    b = el("button", "도우미 설치 · 다시 띄우기"); b.id = "helper-install";
+    var note = el("span", "PC 도우미가 꺼져 있으면 다시 띄우고, 없으면 설치 파일을 받습니다 — 받은 파일을 한 번 실행하면 끝입니다.");
+    note.className = "muted";
+    wrap.appendChild(b); wrap.appendChild(note);
+    $("workers").parentNode.appendChild(wrap);
+    b.onclick = function () {
+      location.href = "youbot-helper:start";      // 깔려 있으면 윈도가 도우미를 띄운다(install_youbot_helper.ps1 이 등록)
+      setTimeout(function () {
+        pingHelper().then(function (alive) {
+          if (alive) return;
+          var url = raw(repo, "youbot-setup.cmd");
+          fetch(url, { cache: "no-store" }).then(function (r) { return r.text(); }).then(function (body) {
+            var a = el("a");
+            a.href = URL.createObjectURL(new Blob([body.replace(/\r?\n/g, "\r\n")], { type: "application/octet-stream" }));
+            a.download = "youbot-setup.cmd"; document.body.appendChild(a); a.click();
+            setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+            note.textContent = "받은 youbot-setup.cmd 를 한 번 실행해 주세요 — 도우미가 서면 이 화면이 스스로 넘어갑니다.";
+          }).catch(function (e) { note.textContent = "설치 파일 받기 실패: " + e.message; });
+        });
+      }, 4000);
+    };
+    return b;
+  }
+  function watchHelper(go) {
+    clearInterval(helperTimer);
+    helperTimer = setInterval(function () { pingHelper().then(function (alive) { if (alive) { clearInterval(helperTimer); go(); } }); },
+                              CFG.launcher_retry_sec * 1000);
   }
 
   // ── PC 도우미 화면(도우미가 연 페이지에서만) ──
@@ -62,7 +164,7 @@
     box.appendChild(l); box.appendChild(i);
     return i;
   }
-  function panel($) {
+  function panel($, manage) {
     var box = document.getElementById("helper");
     if (box) return;
     box = el("div"); box.id = "helper"; $("workers").parentNode.appendChild(box);
@@ -72,10 +174,10 @@
     var pass = field(box, "암호구 (새 기계에만 · 화면과 로그에 남지 않습니다)", true);
     var rl = el("label"), retire = el("input"); retire.type = "checkbox";
     rl.appendChild(retire); rl.appendChild(document.createTextNode(" 이관 뒤 옛 기계 삭제까지")); box.appendChild(rl);
-    var row = el("div"), msg = el("div"), log = el("pre"); row.className = "row"; msg.className = "muted";
+    var row = el("div"), msg = el("div"), meter = el("div"), log = el("pre"); row.className = "row"; msg.className = "muted"; meter.className = "muted";
     log.style.cssText = "max-height:260px;overflow:auto;font-size:12px;white-space:pre-wrap";
     worker.value = "vast1";
-    [state, row, msg, log].forEach(function (e) { box.appendChild(e); });
+    [state, meter, row, msg, log].forEach(function (e) { box.appendChild(e); });
     function send(body) {
       body.token = token.value; body.passphrase = pass.value;
       return api("command", body).then(function (r) {
@@ -95,37 +197,91 @@
       };
       row.appendChild(b);
     });
+    // 발화창 — 도우미가 답한다(사전 문면 + 실측값). 숨김 칸 값은 같은 요청에 한 번만 싣고 지운다.
+    var talk = talkBox($, function (t) {
+      api("say", { text: t, token: token.value, passphrase: pass.value }).then(function () { token.value = ""; pass.value = ""; draw(); })
+        .catch(function () { msg.textContent = LOST; });
+    });
+    var carrying = false;
     function draw() {
       api("state").then(function (s) {
         state.textContent = (s.workers || []).map(function (w) {
-          return w.name + " — " + w.phase + (w.busy && w.busy !== "감시" ? " · " + w.busy + " 중" : "") + (w.why ? " · " + w.why : "") +
+          var lad = (s.ladder || {})[w.name] || {};
+          return w.name + " — " + w.phase + (lad.rung ? " · 사다리 " + lad.rung + "(" + lad.name + ")" : "") +
+            (w.busy && w.busy !== "감시" ? " · " + w.busy + " 중" : "") + (w.why ? " · " + w.why : "") +
             (w.todo ? "\n사람 할 일: " + w.todo : "");
         }).join("\n");
         state.style.whiteSpace = "pre-wrap";
+        meter.textContent = (s.meter && s.meter.line ? s.meter.line : "") + (s.outbox && s.outbox.length ? " · 받아 둔 발화 " + s.outbox.length + "건" : "");
         log.textContent = (s.lines || []).map(function (l) { return l.worker + "  " + l.text; }).join("\n");
+        talk.log((s.chat || []).map(function (c) { return (c.who === "사용자" ? "나: " : "유봇 창: ") + c.text; }));
+        // 워커가 섰고 받아 둔 발화가 있으면 순서대로 워커 화면에 넘긴다(L5 · 관리 화면에서는 머문다).
+        var up = Object.keys(s.up || {});
+        if (!manage && !carrying && up.length && s.outbox && s.outbox.length) {
+          carrying = true;
+          var list = s.outbox.slice(), url = s.up[up[0]];
+          api("carried", { n: list.length }).then(function () { location.href = url + carryHash(list); });
+        }
       }).catch(function () { state.textContent = LOST; });
     }
     draw(); clearInterval(panelTimer); panelTimer = setInterval(draw, 3000);
   }
+  /* 껍데기에서 받아 둔 발화(#q=)를 도우미에게 순서대로 넘긴다. */
+  function takeQueued() {
+    var m = /[#&]q=([^&]*)/.exec(location.hash);
+    if (!m) return Promise.resolve();
+    var list = [];
+    try { list = JSON.parse(decodeURIComponent(m[1])) || []; } catch (e) { list = []; }
+    history.replaceState(null, "", location.pathname + location.search + (location.hash.indexOf("manage") >= 0 ? "#manage" : ""));
+    return list.reduce(function (p, x) { return p.then(function () { return api("say", { text: x.text }); }); }, Promise.resolve());
+  }
 
   window.youbotRun = function (repo, ctx) {
-    var $ = ctx.$, status = ctx.status, raw = ctx.raw, manage = onHelper() && location.hash === "#manage";
+    var $ = ctx.$, status = ctx.status, raw = ctx.raw, cache = ctx.cache, manage = onHelper() && location.hash === "#manage";
     clearTimeout(timer);
     status("저장소를 읽는 중…");
     $("workers").innerHTML = "";
-    if (onHelper()) panel($);
+    if (onHelper()) { takeQueued().then(function () { panel($, manage); }); }
+    else { talkBox($, function (t) { shellSay($, t); }); }
+    function toHelper() {
+      var list = shelf(); shelve([]);
+      status("PC 도우미가 섰습니다 — 도우미 화면으로 넘어갑니다…");
+      location.href = helperUrl("/") + (list.length ? "#q=" + encodeURIComponent(JSON.stringify(list)) : "");
+    }
     function again(why) {
       status(CFG.launcher_down_text + (why ? "\n" + why : "") + "\n" + CFG.launcher_retry_sec + "초마다 다시 붙습니다." +
-             (onHelper() ? "" : "\nPC 도우미가 켜져 있으면 http://127.0.0.1:" + CFG.helper_port + "/ 에서 복구 진행과 기계 명령을 볼 수 있습니다."), true);
+             (onHelper() ? "" : "\n워커가 없어도 아래 발화창은 받습니다."), true);
       $("again").hidden = false;
       clearTimeout(timer); timer = setTimeout(round, CFG.launcher_retry_sec * 1000);
+      // 워커가 없을 때 복구의 손은 PC 도우미다 — 살아 있으면 그 화면으로 넘어가고, 없으면 단추 하나를 보인다.
+      if (!onHelper()) {
+        pingHelper().then(function (alive) {
+          if (alive) return toHelper();
+          status(LOST, true);
+          installButton($, repo, raw);
+          watchHelper(toHelper);
+        });
+      }
+    }
+    function go(w) {
+      if (onHelper()) {   // 도우미에 쌓인 발화를 먼저 받아 함께 넘긴다(넘긴 만큼만 도우미가 지운다)
+        return api("state").then(function (s) {
+          var held = (s.outbox || []).slice();
+          return (held.length ? api("carried", { n: held.length }) : Promise.resolve()).then(function () { location.href = w.url + carryHash(held); });
+        }).catch(function () { location.href = w.url; });
+      }
+      var list = shelf();
+      if (list.length) shelve([]);
+      status(w.name + " 유봇으로 이동합니다…" + (list.length ? "(받아 둔 발화 " + list.length + "건을 넘깁니다)" : ""));
+      location.href = w.url + carryHash(list);
     }
     function round() {
-      return readList(repo, raw).then(function (list) {
+      return readList(repo, raw, cache).then(function (list) {
         var up = list.filter(function (w) { return w.up; });
         if (!up.length) return again(list.map(function (w) { return w.name; }).join(" · "));
         $("again").hidden = true;
         if (list.length === 1 && !manage) {
+          if (onHelper() || shelf().length) return go(list[0]);   // 받아 둔 발화가 있으면 함께 넘긴다
           status(list[0].name + " 유봇으로 이동합니다…");
           location.href = list[0].url;
           return;
@@ -134,13 +290,13 @@
         $("workers").innerHTML = "";
         list.forEach(function (w) {
           var li = el("li"), b = el("button", w.name + (w.up ? "" : " — " + CFG.launcher_down_text));
-          b.disabled = !w.up; b.onclick = function () { location.href = w.url; };
+          b.disabled = !w.up; b.onclick = function () { go(w); };
           li.appendChild(b); $("workers").appendChild(li);
         });
         if (up.length < list.length) { clearTimeout(timer); timer = setTimeout(round, CFG.launcher_retry_sec * 1000); }
       }).catch(function (e) { again("접속 실패: " + (e && e.message ? e.message : e)); });
     }
-    return loadCfg(repo, raw).then(round);
+    return loadCfg(repo, raw, cache).then(round);
   };
   window.youbotRun.version = VERSION;
 })();

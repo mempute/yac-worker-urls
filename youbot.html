@@ -62,11 +62,18 @@
   /* 껍데기(PC 고정): 좌표 입력·저장 + 저장소의 youbot.js 를 매번 최신으로 읽어 실행. 동작 변경은 저장소 push 로 끝난다
      (사용자 결정 2026-12-11 「youbot.html 이 변경될 경우도 자동으로 반영되게」). raw 는 text/plain 이라 <script src> 가
      아니라 fetch + 간접 eval 로 실행한다(저장소는 우리 것 · 공개 · 비밀 0 — UI 를 워커가 서빙하는 것과 같은 신뢰 경계). */
-  var SHELL_VERSION = "2026-12-11.3";  // 판 표지 — 저장소의 최신 youbot.html 과 다르면 새 판을 받아 그 자리에서 다시 실행
+  var SHELL_VERSION = "2026-12-28.1";  // 판 표지 — 저장소의 최신 youbot.html 과 다르면 새 판을 받아 그 자리에서 다시 실행
   var KEY = "yac_urls_repo";
   var DEFAULT_REPO = "mempute/yac-worker-urls";
   var BRANCH = "main";
   var $ = function (id) { return document.getElementById(id); };
+  /* 마지막으로 읽은 사본(TASK-11703) — 깃허브가 답하지 않으면 주소 · 동작 코드를 이 사본으로 붙고(github_down),
+     새 판 동작 코드가 깨졌으면 직전 판으로 되돌려 실행한다(ui_broken). 비밀 0 — 공개 저장소의 글만 둔다. */
+  var CACHE = "yac_youbot_cache:";
+  var cache = {
+    get: function (n) { try { return localStorage.getItem(CACHE + n) || ""; } catch (e) { return ""; } },
+    put: function (n, t) { try { localStorage.setItem(CACHE + n, t); } catch (e) { /* 칸이 차면 사본 없이 계속 */ } }
+  };
   var status = function (msg, err) { var s = $("status"); s.textContent = msg || ""; s.className = err ? "err" : ""; };
 
   function normRepo(v) {
@@ -110,13 +117,25 @@
       return fetch(raw(repo, "youbot.js"), { cache: "no-store" });
     }).then(function (r) {
       if (!r) return null;
-      if (!r.ok) throw new Error("youbot.js HTTP " + r.status);
+      if (!r.ok) { if (cache.get("youbot.js")) return cache.get("youbot.js"); throw new Error("youbot.js HTTP " + r.status); }
       return r.text();
+    }, function (e) {
+      if (cache.get("youbot.js")) return cache.get("youbot.js");   // 깃허브 무응답 — 저장된 판으로 붙는다
+      throw e;
     }).then(function (code) {
       if (code === null) return;
-      (0, eval)(code);
-      if (typeof window.youbotRun !== "function") throw new Error("youbot.js 에 youbotRun 이 없습니다");
-      return window.youbotRun(repo, { $: $, status: status, raw: raw, showForm: showForm });
+      var kept = cache.get("youbot.js");
+      function run(code) {
+        window.youbotRun = null;
+        (0, eval)(code);
+        if (typeof window.youbotRun !== "function") throw new Error("youbot.js 에 youbotRun 이 없습니다");
+      }
+      try { run(code); cache.put("youbot.js", code); } catch (bad) {
+        if (!kept || kept === code) throw bad;
+        status("화면 새 판 적재 실패 — 직전 판으로 엽니다(" + bad.message + ")", true);
+        run(kept);
+      }
+      return window.youbotRun(repo, { $: $, status: status, raw: raw, showForm: showForm, cache: cache });
     }).catch(function (e) {
       status("접속 실패: " + (e && e.message ? e.message : e), true);
       $("again").hidden = false;
