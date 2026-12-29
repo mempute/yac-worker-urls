@@ -10,15 +10,28 @@
    답하고(LLM 0), 도우미가 없으면 이 창의 세션 칸에 순서대로 쌓았다가 도우미 · 워커가 서면 넘긴다(잃는 발화 0 · 비밀 모양은
    쌓지 않는다). ② 도우미 생사를 127.0.0.1 /ping 으로 재고, 없으면 「도우미 설치 · 다시 띄우기」 단추 하나를 보인다 —
    누르면 youbot-helper: 로 다시 띄워 보고, 그래도 없으면 설치 파일(youbot-setup.cmd)을 내려받게 한다. 도우미가 서면
-   스스로 도우미 화면으로 넘어간다. ③ 워커가 서면 쌓인 발화를 #carry 로 워커 화면에 넘긴다(app.js 가 순서대로 보낸다). */
+   스스로 도우미 화면으로 넘어간다. ③ 워커가 서면 쌓인 발화를 #carry 로 워커 화면에 넘긴다(app.js 가 순서대로 보낸다).
+   TASK-11707(PC 파워쉘 칸 · 설계안 TERMINAL-TAB-JUPYTERLAB-20261228.md 6-2절): 도우미가 연 화면(127.0.0.1 · 화면 열쇠)에서만
+   세로 줄에 「파워쉘」 칸을 세운다 — 칸은 이 PC 파일(youbot.js · 도우미가 PC 사본으로 내준다)이 직접 그리고(틀 0), 길은
+   youbot.html 이 도우미 화면에서만 넘기는 ctx.helper.ps 다(워커가 내려준 화면 app.js 는 이 길을 모른다). 「일반」 · 「관리자」 를
+   같이 열 수 있고, 연 칸은 닫지 않고 숨긴다 · 유휴 닫기 없음(시계 0) · 다시 열면 도우미에 살아 있는 칸(/ps/state)에만 다시
+   붙는다(관리자 칸을 새로 띄우지 않으니 확인 창도 다시 뜨지 않는다). 발화창(대화)은 이 칸에 글을 넣지 않는다. 화면 열쇠는
+   도우미가 화면에 넣은 것을 127.0.0.1 연결에만 싣고 화면 · 저장 칸에 남기지 않는다. */
 (function () {
   "use strict";
-  var VERSION = "2026-12-28.1";
+  var VERSION = "2026-12-29.1";
   var CFG = { launcher_retry_sec: 10, launcher_probe_timeout_sec: 8, launcher_down_text: "기계 응답 없음 — 복구 중", helper_port: 8799 };
   var LOST = "PC 도우미가 응답하지 않습니다 — 아래 「도우미 설치 · 다시 띄우기」 단추 하나로 다시 띄웁니다(5분 안에 윈도가 스스로 다시 띄우기도 합니다).";
   var HELD = "PC 도우미가 꺼져 있어 지금은 받아 두기만 합니다({n}번째) — 도우미나 워커가 서면 순서대로 넘깁니다.";
   var SECRET = "비밀 값으로 보이는 글자가 있어 쌓지 않았습니다 — 토큰 · 암호구는 숨김 칸에 넣어 주세요.";
   var SHELF = "youbot.shelf";
+  var PS = {
+    tab: "파워쉘", back: "대화", close: "닫기",
+    modes: [["user", "일반"], ["admin", "관리자"]],
+    hint: "이 PC 의 파워쉘입니다 — 쓰지 않아도 닫지 않습니다. 「관리자」 는 처음 열 때 윈도 확인 창이 한 번 뜹니다.",
+    plain: "터미널 부품(xterm.js)이 없어 글 칸으로 엽니다",
+    lost: "파워쉘 연결이 끊겼습니다 — 칸을 다시 누르면 도우미가 살아 있는 같은 파워쉘에 다시 붙습니다"
+  };
   var timer = null, panelTimer = null, helperTimer = null;
 
   function fetchText(url) {
@@ -226,6 +239,106 @@
     }
     draw(); clearInterval(panelTimer); panelTimer = setInterval(draw, 3000);
   }
+  // ── 파워쉘 칸(TASK-11707 · 도우미가 연 화면에서만 · 이 PC 파일이 그린다 · 시계 없음) ──
+  // 길: ctx.helper.ps(youbot.html 이 도우미 화면에서만 넘긴다) — 실시간 연결 ws?kind=user|admin&k=<화면 열쇠>.
+  // 오가는 줄: 화면 → 도우미 in · size · close / 도우미 → 화면 out · lost · fail · detached(scripts/pc/youbot_helper.py PsHub).
+  function psTab($, H) {
+    if (!H || !H.ps || !H.key || document.getElementById("ps")) return;   // 도우미 없이 연 화면(휴대폰 등)에는 이 칸을 세우지 않는다
+    var main = $("workers").parentNode;
+    var strip = el("div"), toMain = el("button", PS.back), toPs = el("button", PS.tab);
+    strip.id = "ps-strip"; strip.className = "row"; toMain.className = "ghost";
+    strip.appendChild(toMain); strip.appendChild(toPs);
+    var pane = el("div"), head = el("div"), line = el("div", PS.hint), body = el("div");
+    pane.id = "ps"; pane.hidden = true; head.className = "row"; line.className = "muted";
+    body.style.cssText = "height:60vh;position:relative;background:#111;color:#ddd";
+    pane.appendChild(head); pane.appendChild(line); pane.appendChild(body);
+    main.appendChild(strip); main.appendChild(pane);
+    var conns = {};
+    function say(t) { line.textContent = t; }
+    function others(hide) {   // 메인 화면 칸을 숨겼다 되살린다(원래 숨김 상태는 그대로 돌려놓는다)
+      Array.prototype.forEach.call(main.children, function (c) {
+        if (c === strip || c === pane) return;
+        if (hide) { c.setAttribute("data-ps-was", c.hidden ? "1" : "0"); c.hidden = true; }
+        else if (c.hasAttribute("data-ps-was")) { c.hidden = c.getAttribute("data-ps-was") === "1"; c.removeAttribute("data-ps-was"); }
+      });
+    }
+    function show(kind) {   // 연 칸은 지우지 않고 숨긴다 — 다른 칸 · 메인에 다녀와도 치던 파워쉘이 그대로
+      Object.keys(conns).forEach(function (k) { conns[k].box.hidden = k !== kind; });
+    }
+    function send(c, msg) { if (c.ws && c.ws.readyState === 1) c.ws.send(JSON.stringify(msg)); }
+    function screen(kind) {   // 터미널 부품(있으면) · 없으면 글 칸 — 칸마다 하나
+      var c = { kind: kind, box: el("div"), cols: 120, rows: 30 };
+      c.box.style.cssText = "position:absolute;left:0;top:0;right:0;bottom:0;display:flex;flex-direction:column";
+      body.appendChild(c.box);
+      if (window.Terminal) {
+        var t = new window.Terminal({ fontSize: 13 });
+        t.open(c.box);
+        t.onData(function (d) { send(c, { t: "in", d: d }); });
+        if (t.onResize) t.onResize(function (s) { send(c, { t: "size", c: s.cols, r: s.rows }); });
+        c.cols = t.cols || c.cols; c.rows = t.rows || c.rows;
+        c.write = function (s) { t.write(s); };
+      } else {
+        say(PS.plain);
+        var pre = el("pre"), inp = el("input");
+        pre.style.cssText = "flex:1;margin:0;overflow:auto;white-space:pre-wrap;font:13px monospace;padding:6px";
+        inp.placeholder = "명령 — Enter"; inp.autocomplete = "off"; inp.spellcheck = false;
+        inp.addEventListener("keydown", function (e) { if (e.key === "Enter") { send(c, { t: "in", d: inp.value + "\r" }); inp.value = ""; } });
+        c.box.appendChild(pre); c.box.appendChild(inp);
+        c.write = function (s) { pre.textContent += s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ""); pre.scrollTop = pre.scrollHeight; };
+      }
+      return c;
+    }
+    function open(kind) {   // 누르면 바로 연다(로그인 · 확인 창 · 암호 0) — 살아 있으면 도우미가 같은 파워쉘에 다시 붙인다
+      var c = conns[kind] || (conns[kind] = screen(kind));
+      show(kind); say(PS.hint);
+      if (c.ws && c.ws.readyState <= 1) return c;
+      c.ended = false;
+      c.ws = new WebSocket(H.ps.ws + "?kind=" + encodeURIComponent(kind) + "&cols=" + c.cols + "&rows=" + c.rows +
+                           "&k=" + encodeURIComponent(H.key));
+      c.ws.onmessage = function (e) {
+        var m;
+        try { m = JSON.parse(e.data); } catch (x) { return; }
+        if (m.t === "out") { c.write(m.d); return; }
+        if (m.t === "lost" || m.t === "fail" || m.t === "detached") {   // 말없는 끊김 0 — 끝나면 반드시 한 줄
+          c.ended = true; say(m.d); c.write("\r\n[" + m.d + "]\r\n");
+        }
+      };
+      c.ws.onclose = function () { if (!c.ended) { c.ended = true; say(PS.lost); } };
+      c.ws.onerror = function () { if (!c.ended) { c.ended = true; say(PS.lost); } };
+      return c;
+    }
+    function shut(kind) {   // 닫는 것은 사람이 닫을 때뿐이다
+      var c = conns[kind];
+      if (c) { c.ended = true; send(c, { t: "close" }); }
+      var urlClose = H.ps.close + "?kind=" + encodeURIComponent(kind);
+      fetch(urlClose, { method: "POST", headers: { "X-Youbot-Key": H.key }, cache: "no-store" })
+        .catch(function () { say(LOST); });
+      if (c) { if (c.ws) c.ws.close(); body.removeChild(c.box); delete conns[kind]; }
+      var rest = Object.keys(conns); if (rest.length) show(rest[0]);
+    }
+    (H.ps.kinds || ["user", "admin"]).forEach(function (kind) {
+      var b = el("button", psLabel(kind)), x = el("button", PS.close);
+      x.className = "ghost";
+      b.onclick = function () { open(kind); };
+      x.onclick = function () { shut(kind); };
+      head.appendChild(b); head.appendChild(x);
+    });
+    toPs.onclick = function () {
+      others(true); pane.hidden = false;
+      if (Object.keys(conns).length) return;
+      // 화면을 다시 열었다 — 도우미에 살아 있는 칸에만 다시 붙는다(관리자 칸을 새로 띄우지 않으니 확인 창도 뜨지 않는다)
+      var urlState = H.ps.state;
+      fetch(urlState, { headers: { "X-Youbot-Key": H.key }, cache: "no-store" }).then(function (r) { return r.json(); })
+        .then(function (s) { return Object.keys((s && s.open) || {}).filter(function (k) { return s.open[k]; }); }, function () { return []; })
+        .then(function (live) {
+          if (!live.length) return open("user");
+          live.forEach(function (k) { open(k); });
+          show(live[0]);
+        });
+    };
+    toMain.onclick = function () { pane.hidden = true; others(false); };
+  }
+  function psLabel(kind) { var hit = PS.modes.filter(function (m) { return m[0] === kind; })[0]; return hit ? hit[1] : kind; }
   /* 껍데기에서 받아 둔 발화(#q=)를 도우미에게 순서대로 넘긴다. */
   function takeQueued() {
     var m = /[#&]q=([^&]*)/.exec(location.hash);
@@ -241,7 +354,7 @@
     clearTimeout(timer);
     status("저장소를 읽는 중…");
     $("workers").innerHTML = "";
-    if (onHelper()) { takeQueued().then(function () { panel($, manage); }); }
+    if (onHelper()) { psTab($, ctx.helper); takeQueued().then(function () { panel($, manage); }); }
     else { talkBox($, function (t) { shellSay($, t); }); }
     function toHelper() {
       var list = shelf(); shelve([]);

@@ -17,6 +17,10 @@
      바뀌어도 사람이 이 파일을 다시 받을 일이 없다(사용자 결정 2026-12-11 22:26).
   5) 껍데기 자체가 바뀌어도 된다 — 클릭 시 저장소 최신 youbot.html 의 판 표지(SHELL_VERSION)를 비교해 다르면 새 판을
      받아 그 자리에서 다시 실행한다(사용자 결정 22:28). 「PC 파일 갱신」 은 새 판을 디스크에 저장한다(선택).
+  6) PC 도우미(127.0.0.1)가 연 화면이면 동작 코드를 깃허브가 아니라 도우미가 PC 에 받아 둔 사본(/youbot.js)으로 읽고,
+     ctx.helper 로 도우미 좌표를 넘긴다 — 터미널 화면의 「파워쉘」 칸은 이 PC 화면 파일만 그리고, 워커가 내려준 화면
+     (틀 안의 유봇 창 · 주피터랩)은 파워쉘 길에 닿지 못한다. 도우미 없이 연 화면(휴대폰 등)에는 ctx.helper 가 없어 칸이
+     서지 않는다(TASK-11707 · 설계안 6-2절). 화면 열쇠는 도우미가 넣고 사람이 입력하지 않는다.
 -->
 <style>
   :root { color-scheme: light dark; font-family: system-ui, "Noto Sans KR", sans-serif; }
@@ -62,7 +66,7 @@
   /* 껍데기(PC 고정): 좌표 입력·저장 + 저장소의 youbot.js 를 매번 최신으로 읽어 실행. 동작 변경은 저장소 push 로 끝난다
      (사용자 결정 2026-12-11 「youbot.html 이 변경될 경우도 자동으로 반영되게」). raw 는 text/plain 이라 <script src> 가
      아니라 fetch + 간접 eval 로 실행한다(저장소는 우리 것 · 공개 · 비밀 0 — UI 를 워커가 서빙하는 것과 같은 신뢰 경계). */
-  var SHELL_VERSION = "2026-12-28.1";  // 판 표지 — 저장소의 최신 youbot.html 과 다르면 새 판을 받아 그 자리에서 다시 실행
+  var SHELL_VERSION = "2026-12-29.1";  // 판 표지 — 저장소의 최신 youbot.html 과 다르면 새 판을 받아 그 자리에서 다시 실행
   var KEY = "yac_urls_repo";
   var DEFAULT_REPO = "mempute/yac-worker-urls";
   var BRANCH = "main";
@@ -74,6 +78,17 @@
     get: function (n) { try { return localStorage.getItem(CACHE + n) || ""; } catch (e) { return ""; } },
     put: function (n, t) { try { localStorage.setItem(CACHE + n, t); } catch (e) { /* 칸이 차면 사본 없이 계속 */ } }
   };
+  /* PC 도우미가 연 화면인가(TASK-11707) — 도우미는 127.0.0.1 에서만 듣고 화면을 내줄 때 열쇠를 스스로 넣는다.
+     값(열쇠)은 화면에 보이지 않고 저장소 · 사본에도 싣지 않는다. 도우미 화면이 아니면 null(파워쉘 칸 없음). */
+  function helperCtx() {
+    var k = "";
+    try { k = sessionStorage.getItem("youbot_helper_key") || ""; } catch (e) { k = ""; }
+    if (!k || location.protocol !== "http:" || !/^(127\.0\.0\.1|localhost)$/.test(location.hostname) || window.top !== window.self) return null;
+    var port = parseInt(location.port, 10) || 80;
+    return { key: k, port: port, origin: location.origin,
+             ps: { ws: "ws://" + location.host + "/ps/ws", state: "/ps/state", close: "/ps/close", kinds: ["user", "admin"] } };
+  }
+  var HELPER = helperCtx();
   var status = function (msg, err) { var s = $("status"); s.textContent = msg || ""; s.className = err ? "err" : ""; };
 
   function normRepo(v) {
@@ -112,10 +127,16 @@
   }
   function boot(repo) {
     status("입구 코드를 읽는 중…");
-    return ensureLatest(repo).then(function (replaced) {
-      if (replaced) return;
-      return fetch(raw(repo, "youbot.js"), { cache: "no-store" });
-    }).then(function (r) {
+    /* 도우미 화면은 판 바꿔 끼우기 · 깃허브 읽기 대신 도우미가 화면과 함께 실어 준 PC 사본(__youbotLocalJs)을 쓴다(도우미는
+       뜰 때 허브 새 판으로 스스로 갱신한다) — 파워쉘 칸을 그리는 코드가 PC 밖에서 그 자리에 끼어들지 않게. 사본이 없으면 종전 길. */
+    var local = HELPER && typeof window.__youbotLocalJs === "string" ? window.__youbotLocalJs : "";
+    var first = local
+      ? Promise.resolve({ ok: true, text: function () { return local; } })
+      : ensureLatest(repo).then(function (replaced) {
+          if (replaced) return;
+          return fetch(raw(repo, "youbot.js"), { cache: "no-store" });
+        });
+    return first.then(function (r) {
       if (!r) return null;
       if (!r.ok) { if (cache.get("youbot.js")) return cache.get("youbot.js"); throw new Error("youbot.js HTTP " + r.status); }
       return r.text();
@@ -135,7 +156,7 @@
         status("화면 새 판 적재 실패 — 직전 판으로 엽니다(" + bad.message + ")", true);
         run(kept);
       }
-      return window.youbotRun(repo, { $: $, status: status, raw: raw, showForm: showForm, cache: cache });
+      return window.youbotRun(repo, { $: $, status: status, raw: raw, showForm: showForm, cache: cache, helper: HELPER });
     }).catch(function (e) {
       status("접속 실패: " + (e && e.message ? e.message : e), true);
       $("again").hidden = false;
