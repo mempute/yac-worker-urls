@@ -16,11 +16,19 @@
    youbot.html 이 도우미 화면에서만 넘기는 ctx.helper.ps 다(워커가 내려준 화면 app.js 는 이 길을 모른다). 「일반」 · 「관리자」 를
    같이 열 수 있고, 연 칸은 닫지 않고 숨긴다 · 유휴 닫기 없음(시계 0) · 다시 열면 도우미에 살아 있는 칸(/ps/state)에만 다시
    붙는다(관리자 칸을 새로 띄우지 않으니 확인 창도 다시 뜨지 않는다). 발화창(대화)은 이 칸에 글을 넣지 않는다. 화면 열쇠는
-   도우미가 화면에 넣은 것을 127.0.0.1 연결에만 싣고 화면 · 저장 칸에 남기지 않는다. */
+   도우미가 화면에 넣은 것을 127.0.0.1 연결에만 싣고 화면 · 저장 칸에 남기지 않는다.
+   TASK-11828(파워쉘 문 칸 · 사건 PLN-81892): 여는 길(파일 · 깃허브 판 · 도우미 주소 · 틀 안)과 상관없이 「파워쉘」 칸은 늘 선다.
+   도우미 좌표가 없는 화면에서는 그 칸이 「문」이다(psDoor) — 누르면 /ping 을 재어 살아 있으면 도우미 화면(#ps)으로 붙고,
+   죽어 있으면 칸 안 「도우미 띄우기」 단추가 youbot-helper:start 로 띄운 뒤 사전 간격으로 /ping 을 재어 살아나면 저절로 붙으며,
+   사전 시한 안에 살아나지 않으면 설치 파일을 내려받게 한다. 문은 셸 연결을 갖지 않는다 — 실제 셸은 여전히 도우미가 열쇠 · 출처
+   (127.0.0.1)를 확인한 psTab 뿐이다. */
 (function () {
   "use strict";
-  var VERSION = "2026-12-29.1";
-  var CFG = { launcher_retry_sec: 10, launcher_probe_timeout_sec: 8, launcher_down_text: "기계 응답 없음 — 복구 중", helper_port: 8799 };
+  var VERSION = "2026-12-30.1";
+  /* launcher_wake_*(TASK-11828 문 칸 — 띄운 뒤 /ping 간격 · 설치 파일로 넘어가는 시한)는 아직 사전(config/youbot_helper.yml)에
+     없는 화면 기본값이다 — 사전에 실리면 youbot_launcher.json 이 그 값으로 덮는다(loadCfg). */
+  var CFG = { launcher_retry_sec: 10, launcher_probe_timeout_sec: 8, launcher_down_text: "기계 응답 없음 — 복구 중", helper_port: 8799,
+              launcher_wake_poll_sec: 3, launcher_wake_limit_sec: 20 };
   var LOST = "PC 도우미가 응답하지 않습니다 — 아래 「도우미 설치 · 다시 띄우기」 단추 하나로 다시 띄웁니다(5분 안에 윈도가 스스로 다시 띄우기도 합니다).";
   var HELD = "PC 도우미가 꺼져 있어 지금은 받아 두기만 합니다({n}번째) — 도우미나 워커가 서면 순서대로 넘깁니다.";
   var SECRET = "비밀 값으로 보이는 글자가 있어 쌓지 않았습니다 — 토큰 · 암호구는 숨김 칸에 넣어 주세요.";
@@ -30,7 +38,14 @@
     modes: [["user", "일반"], ["admin", "관리자"]],
     hint: "이 PC 의 파워쉘입니다 — 쓰지 않아도 닫지 않습니다. 「관리자」 는 처음 열 때 윈도 확인 창이 한 번 뜹니다.",
     plain: "터미널 부품(xterm.js)이 없어 글 칸으로 엽니다",
-    lost: "파워쉘 연결이 끊겼습니다 — 칸을 다시 누르면 도우미가 살아 있는 같은 파워쉘에 다시 붙습니다"
+    lost: "파워쉘 연결이 끊겼습니다 — 칸을 다시 누르면 도우미가 살아 있는 같은 파워쉘에 다시 붙습니다",
+    // 문 칸(TASK-11828) — 도우미 좌표가 없는 화면
+    probing: "PC 도우미를 찾는 중…",
+    joining: "PC 도우미가 살아 있습니다 — 도우미 화면의 파워쉘로 붙습니다…",
+    dead: "PC 도우미가 꺼져 있습니다 — 「도우미 띄우기」 를 누르면 띄우고, 살아나면 저절로 파워쉘로 붙습니다.",
+    wake: "도우미 띄우기",
+    waking: "도우미를 띄우는 중 — {n}초마다 살아났는지 잽니다…",
+    nostart: "도우미가 살아나지 않았습니다(주소 등록 없음) — 설치 파일(youbot-setup.cmd)을 받았습니다. 한 번 실행하면 저절로 붙습니다."
   };
   var timer = null, panelTimer = null, helperTimer = null;
 
@@ -132,6 +147,17 @@
   }
 
   // ── 도우미 설치 · 다시 띄우기(껍데기에서만 · 단추 하나) ──
+  /* 설치 파일(youbot-setup.cmd)을 공개 저장소에서 받아 내려받게 한다 — installButton · 문 칸(psDoor) 한 벌. */
+  function fetchSetup(repo, raw, note, done) {
+    var url = raw(repo, "youbot-setup.cmd");
+    fetch(url, { cache: "no-store" }).then(function (r) { return r.text(); }).then(function (body) {
+      var a = el("a");
+      a.href = URL.createObjectURL(new Blob([body.replace(/\r?\n/g, "\r\n")], { type: "application/octet-stream" }));
+      a.download = "youbot-setup.cmd"; document.body.appendChild(a); a.click();
+      setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+      note.textContent = done;
+    }).catch(function (e) { note.textContent = "설치 파일 받기 실패: " + e.message; });
+  }
   function installButton($, repo, raw) {
     var b = document.getElementById("helper-install");
     if (b) { b.hidden = false; return b; }
@@ -146,14 +172,7 @@
       setTimeout(function () {
         pingHelper().then(function (alive) {
           if (alive) return;
-          var url = raw(repo, "youbot-setup.cmd");
-          fetch(url, { cache: "no-store" }).then(function (r) { return r.text(); }).then(function (body) {
-            var a = el("a");
-            a.href = URL.createObjectURL(new Blob([body.replace(/\r?\n/g, "\r\n")], { type: "application/octet-stream" }));
-            a.download = "youbot-setup.cmd"; document.body.appendChild(a); a.click();
-            setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
-            note.textContent = "받은 youbot-setup.cmd 를 한 번 실행해 주세요 — 도우미가 서면 이 화면이 스스로 넘어갑니다.";
-          }).catch(function (e) { note.textContent = "설치 파일 받기 실패: " + e.message; });
+          fetchSetup(repo, raw, note, "받은 youbot-setup.cmd 를 한 번 실행해 주세요 — 도우미가 서면 이 화면이 스스로 넘어갑니다.");
         });
       }, 4000);
     };
@@ -337,8 +356,66 @@
         });
     };
     toMain.onclick = function () { pane.hidden = true; others(false); };
+    if (psStay()) toPs.onclick();   // 문 칸(psDoor)이 #ps 로 넘겨 왔다 — 손 0 으로 파워쉘을 연다
   }
   function psLabel(kind) { var hit = PS.modes.filter(function (m) { return m[0] === kind; })[0]; return hit ? hit[1] : kind; }
+  function psStay() { return /^#ps\b/.test(location.hash); }
+  // ── 파워쉘 문 칸(TASK-11828 · 도우미 좌표가 없는 화면 — 파일 · 깃허브 판 · 틀 안) ──
+  // 셸 연결 0 — 하는 일은 도우미 생사 재기(/ping) · 도우미 화면(#ps)으로 넘기기 · youbot-helper:start · 설치 파일 받기뿐이다.
+  function psDoor($, repo, raw) {
+    if (document.getElementById("ps") || document.getElementById("ps-door")) return;   // psTab 이 섰으면 문은 없다(칸 하나)
+    var main = $("workers").parentNode;
+    var strip = el("div"), toMain = el("button", PS.back), toPs = el("button", PS.tab);
+    strip.id = "ps-strip"; strip.className = "row"; toMain.className = "ghost";
+    strip.appendChild(toMain); strip.appendChild(toPs);
+    var pane = el("div"), line = el("div", PS.probing), row = el("div"), wake = el("button", PS.wake);
+    pane.id = "ps-door"; pane.hidden = true; line.className = "muted"; row.className = "row"; wake.hidden = true;
+    row.appendChild(wake); pane.appendChild(line); pane.appendChild(row);
+    var h1 = main.querySelector("h1");
+    main.insertBefore(strip, h1 ? h1.nextSibling : main.firstChild); main.appendChild(pane);
+    var poll = null;
+    function join() {   // 살아 있다 — 도우미 화면으로 붙는다(손으로 주소를 넣지 않는다 · 쌓인 발화도 함께)
+      clearInterval(poll); clearInterval(helperTimer);
+      var list = shelf(); shelve([]);
+      line.textContent = PS.joining;
+      var url = helperUrl("/") + "#ps" + (list.length ? "&q=" + encodeURIComponent(JSON.stringify(list)) : "");
+      if (window.top !== window.self) window.open(url, "_blank");   // 틀 안에서는 파워쉘이 서지 않는다 — 맨 위 창으로 연다
+      else location.href = url;
+    }
+    function others(hide) {
+      Array.prototype.forEach.call(main.children, function (c) {
+        if (c === strip || c === pane || c.tagName === "H1") return;
+        if (hide) { c.setAttribute("data-ps-was", c.hidden ? "1" : "0"); c.hidden = true; }
+        else if (c.hasAttribute("data-ps-was")) { c.hidden = c.getAttribute("data-ps-was") === "1"; c.removeAttribute("data-ps-was"); }
+      });
+    }
+    wake.onclick = function () {   // 등록된 주소로 띄우고 · 사전 간격으로 재고 · 시한을 넘기면 설치 파일
+      wake.disabled = true;
+      line.textContent = PS.waking.replace("{n}", CFG.launcher_wake_poll_sec);
+      location.href = "youbot-helper:start";      // install_youbot_helper.ps1 이 HKCU 에 등록한 주소(installButton 과 같은 길)
+      var until = Date.now() + CFG.launcher_wake_limit_sec * 1000, gave = false;
+      clearInterval(poll);
+      poll = setInterval(function () {
+        pingHelper().then(function (alive) {
+          if (alive) return join();
+          if (!gave && Date.now() >= until) {
+            gave = true; wake.disabled = false;
+            fetchSetup(repo, raw, line, PS.nostart);
+          }
+        });
+      }, CFG.launcher_wake_poll_sec * 1000);
+    };
+    toPs.onclick = function () {
+      others(true); pane.hidden = false;
+      line.textContent = PS.probing;
+      pingHelper().then(function (alive) {
+        if (alive) return join();
+        line.textContent = PS.dead; wake.hidden = false;
+      });
+    };
+    toMain.onclick = function () { pane.hidden = true; others(false); };
+    return pane;
+  }
   /* 껍데기에서 받아 둔 발화(#q=)를 도우미에게 순서대로 넘긴다. */
   function takeQueued() {
     var m = /[#&]q=([^&]*)/.exec(location.hash);
@@ -351,11 +428,13 @@
 
   window.youbotRun = function (repo, ctx) {
     var $ = ctx.$, status = ctx.status, raw = ctx.raw, cache = ctx.cache, manage = onHelper() && location.hash === "#manage";
+    var stay = manage || (onHelper() && psStay());   // 파워쉘로 붙으러 온 도우미 화면은 워커 화면으로 넘어가지 않는다
     clearTimeout(timer);
     status("저장소를 읽는 중…");
     $("workers").innerHTML = "";
-    if (onHelper()) { psTab($, ctx.helper); takeQueued().then(function () { panel($, manage); }); }
+    if (onHelper()) { psTab($, ctx.helper); takeQueued().then(function () { panel($, stay); }); }
     else { talkBox($, function (t) { shellSay($, t); }); }
+    psDoor($, repo, raw);   // 파워쉘 칸은 여는 길과 상관없이 늘 선다 — psTab 이 서지 못한 화면에서는 문 칸(TASK-11828)
     function toHelper() {
       var list = shelf(); shelve([]);
       status("PC 도우미가 섰습니다 — 도우미 화면으로 넘어갑니다…");
@@ -393,7 +472,7 @@
         var up = list.filter(function (w) { return w.up; });
         if (!up.length) return again(list.map(function (w) { return w.name; }).join(" · "));
         $("again").hidden = true;
-        if (list.length === 1 && !manage) {
+        if (list.length === 1 && !stay) {
           if (onHelper() || shelf().length) return go(list[0]);   // 받아 둔 발화가 있으면 함께 넘긴다
           status(list[0].name + " 유봇으로 이동합니다…");
           location.href = list[0].url;
