@@ -21,15 +21,21 @@
    도우미 좌표가 없는 화면에서는 그 칸이 「문」이다(psDoor) — 누르면 /ping 을 재어 살아 있으면 도우미 화면(#ps)으로 붙고,
    죽어 있으면 칸 안 「도우미 띄우기」 단추가 youbot-helper:start 로 띄운 뒤 사전 간격으로 /ping 을 재어 살아나면 저절로 붙으며,
    사전 시한 안에 살아나지 않으면 설치 파일을 내려받게 한다. 문은 셸 연결을 갖지 않는다 — 실제 셸은 여전히 도우미가 열쇠 · 출처
-   (127.0.0.1)를 확인한 psTab 뿐이다. */
+   (127.0.0.1)를 확인한 psTab 뿐이다.
+   TASK-11827(PLN-81882 · 파일로 연 입구에 파워쉘 칸이 없다): 종전에는 도우미 생사를 워커가 모두 죽었을 때만 재서, 파일로
+   연 youbot.html 은 워커가 서 있으면 곧장 워커로 넘어가 도우미 화면(칸이 서는 유일한 자리)에 닿지 못했다. 이제 도우미 화면이
+   아니면 맨 먼저 /ping 을 한 번 재어 ① 살아 있으면 도우미 화면 #ps(문 칸 join 과 같은 자리 — 워커로 곧장 떠나지 않고 칸을
+   연다)로 넘기고 ② 없으면 HELPER_DOWN 한 줄 + 「도우미 설치 · 다시 띄우기」 단추를 보인다(조용한 빠짐 0) — 파일로 연
+   화면(file:)에서는 그 줄이 보이도록 워커 1대여도 곧장 넘어가지 않고 단추로 고른다. 열쇠 · 출처 지킴 불변. */
 (function () {
   "use strict";
-  var VERSION = "2026-12-30.1";
+  var VERSION = "2026-12-30.2";
   /* launcher_wake_*(TASK-11828 문 칸 — 띄운 뒤 /ping 간격 · 설치 파일로 넘어가는 시한)는 아직 사전(config/youbot_helper.yml)에
      없는 화면 기본값이다 — 사전에 실리면 youbot_launcher.json 이 그 값으로 덮는다(loadCfg). */
   var CFG = { launcher_retry_sec: 10, launcher_probe_timeout_sec: 8, launcher_down_text: "기계 응답 없음 — 복구 중", helper_port: 8799,
               launcher_wake_poll_sec: 3, launcher_wake_limit_sec: 20 };
   var LOST = "PC 도우미가 응답하지 않습니다 — 아래 「도우미 설치 · 다시 띄우기」 단추 하나로 다시 띄웁니다(5분 안에 윈도가 스스로 다시 띄우기도 합니다).";
+  var HELPER_DOWN = "PC 도우미가 떠 있지 않아 파워쉘 칸이 없습니다 — 아래 「도우미 설치 · 다시 띄우기」 단추를 누르면 띄웁니다(처음이면 받은 youbot-setup.cmd 를 한 번 실행).";
   var HELD = "PC 도우미가 꺼져 있어 지금은 받아 두기만 합니다({n}번째) — 도우미나 워커가 서면 순서대로 넘깁니다.";
   var SECRET = "비밀 값으로 보이는 글자가 있어 쌓지 않았습니다 — 토큰 · 암호구는 숨김 칸에 넣어 주세요.";
   var SHELF = "youbot.shelf";
@@ -429,16 +435,18 @@
   window.youbotRun = function (repo, ctx) {
     var $ = ctx.$, status = ctx.status, raw = ctx.raw, cache = ctx.cache, manage = onHelper() && location.hash === "#manage";
     var stay = manage || (onHelper() && psStay());   // 파워쉘로 붙으러 온 도우미 화면은 워커 화면으로 넘어가지 않는다
+    var helperDown = false;   // 껍데기에서 /ping 을 재어 도우미가 없다고 안 뒤면 참(HELPER_DOWN 한 줄을 띄운 상태 — TASK-11827)
     clearTimeout(timer);
     status("저장소를 읽는 중…");
     $("workers").innerHTML = "";
     if (onHelper()) { psTab($, ctx.helper); takeQueued().then(function () { panel($, stay); }); }
     else { talkBox($, function (t) { shellSay($, t); }); }
     psDoor($, repo, raw);   // 파워쉘 칸은 여는 길과 상관없이 늘 선다 — psTab 이 서지 못한 화면에서는 문 칸(TASK-11828)
-    function toHelper() {
-      var list = shelf(); shelve([]);
+    function toHelper(tag) {   // tag "#ps" — 도우미 화면에서 워커로 곧장 떠나지 않고 파워쉘 칸을 연다(문 칸 join 과 같은 자리)
+      var list = shelf(), q = list.length ? "q=" + encodeURIComponent(JSON.stringify(list)) : "";
+      shelve([]);
       status("PC 도우미가 섰습니다 — 도우미 화면으로 넘어갑니다…");
-      location.href = helperUrl("/") + (list.length ? "#q=" + encodeURIComponent(JSON.stringify(list)) : "");
+      location.href = helperUrl("/") + (tag || "") + (q ? (tag ? "&" : "#") + q : "");
     }
     function again(why) {
       status(CFG.launcher_down_text + (why ? "\n" + why : "") + "\n" + CFG.launcher_retry_sec + "초마다 다시 붙습니다." +
@@ -472,13 +480,15 @@
         var up = list.filter(function (w) { return w.up; });
         if (!up.length) return again(list.map(function (w) { return w.name; }).join(" · "));
         $("again").hidden = true;
-        if (list.length === 1 && !stay) {
+        // 도우미 없음 한 줄을 띄운 파일 화면은 곧장 넘어가지 않는다(고지 · 단추가 사라지지 않게 — TASK-11827) · 깃허브 판은 종전대로
+        var hold = helperDown && location.protocol === "file:";
+        if (list.length === 1 && !stay && !hold) {
           if (onHelper() || shelf().length) return go(list[0]);   // 받아 둔 발화가 있으면 함께 넘긴다
           status(list[0].name + " 유봇으로 이동합니다…");
           location.href = list[0].url;
           return;
         }
-        status(manage ? "기계 관리 화면입니다." : "워커를 고르세요.");
+        status(manage ? "기계 관리 화면입니다." : helperDown ? HELPER_DOWN + "\n워커를 고르세요." : "워커를 고르세요.", helperDown);
         $("workers").innerHTML = "";
         list.forEach(function (w) {
           var li = el("li"), b = el("button", w.name + (w.up ? "" : " — " + CFG.launcher_down_text));
@@ -488,7 +498,20 @@
         if (up.length < list.length) { clearTimeout(timer); timer = setTimeout(round, CFG.launcher_retry_sec * 1000); }
       }).catch(function (e) { again("접속 실패: " + (e && e.message ? e.message : e)); });
     }
-    return loadCfg(repo, raw, cache).then(round);
+    /* 껍데기(파일 · 깃허브 판)는 워커를 읽기 전에 도우미를 한 번 잰다 — 파워쉘 칸은 도우미 화면에서만 서므로(TASK-11707),
+       살아 있으면 그 화면 #ps 로 넘기고, 없으면 까닭 한 줄 + 단추를 보이고 도우미가 서면 스스로 넘어간다(TASK-11827). */
+    function firstPing() {
+      if (onHelper()) return Promise.resolve(false);
+      return pingHelper().then(function (alive) {
+        if (alive) { toHelper("#ps"); return true; }
+        helperDown = true;
+        status(HELPER_DOWN, true);
+        installButton($, repo, raw);
+        watchHelper(function () { toHelper("#ps"); });
+        return false;
+      });
+    }
+    return loadCfg(repo, raw, cache).then(firstPing).then(function (moved) { if (!moved) return round(); });
   };
   window.youbotRun.version = VERSION;
 })();
