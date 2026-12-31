@@ -29,7 +29,7 @@
    화면(file:)에서는 그 줄이 보이도록 워커 1대여도 곧장 넘어가지 않고 단추로 고른다. 열쇠 · 출처 지킴 불변. */
 (function () {
   "use strict";
-  var VERSION = "2026-12-30.2";
+  var VERSION = "2026-12-31.1";
   /* launcher_wake_*(TASK-11828 문 칸 — 띄운 뒤 /ping 간격 · 설치 파일로 넘어가는 시한)는 아직 사전(config/youbot_helper.yml)에
      없는 화면 기본값이다 — 사전에 실리면 youbot_launcher.json 이 그 값으로 덮는다(loadCfg). */
   var CFG = { launcher_retry_sec: 10, launcher_probe_timeout_sec: 8, launcher_down_text: "기계 응답 없음 — 복구 중", helper_port: 8799,
@@ -480,8 +480,9 @@
         var up = list.filter(function (w) { return w.up; });
         if (!up.length) return again(list.map(function (w) { return w.name; }).join(" · "));
         $("again").hidden = true;
-        // 도우미 없음 한 줄을 띄운 파일 화면은 곧장 넘어가지 않는다(고지 · 단추가 사라지지 않게 — TASK-11827) · 깃허브 판은 종전대로
-        var hold = helperDown && location.protocol === "file:";
+        // 도우미 없음 한 줄을 띄운 입구는 여는 길(파일 · 깃허브 판)과 무관하게 곧장 넘어가지 않는다
+        // (고지 · 단추가 사라지지 않게 — TASK-11827 · 깃허브 판까지 넓힘 TASK-11870) · 워커로는 워커 단추로 넘어간다
+        var hold = helperDown;
         if (list.length === 1 && !stay && !hold) {
           if (onHelper() || shelf().length) return go(list[0]);   // 받아 둔 발화가 있으면 함께 넘긴다
           status(list[0].name + " 유봇으로 이동합니다…");
